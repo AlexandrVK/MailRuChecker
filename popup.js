@@ -1,10 +1,11 @@
-// popup.js — version with background-tab open/wait/close and instant removal from UI
-document.addEventListener("DOMContentLoaded", refresh);
-
+// popup.js — Mail.ru Checker UI with single and bulk mark-read operations
 const UNREAD_FILTER_URL = "https://e.mail.ru/search/?q_read=1";
 const LAST_MESSAGES_KEY = "lastMessages";
 
-// Стили перенесены в popup.css
+document.addEventListener("DOMContentLoaded", async () => {
+  await updateCache();
+  await refresh();
+});
 
 // ---- Основное обновление списка ----
 async function refresh() {
@@ -23,38 +24,35 @@ async function refresh() {
     list.innerHTML = "";
 
     if (!accounts.length) {
-      list.innerHTML = `
-	      <div class="empty">Аккаунт не найден. Введите email:</div>
-	      <input type="text" id="manualEmail" placeholder="user@mail.ru">
-	      <button id="saveEmail">Сохранить</button>
-	    `;
-
-      document
-        .getElementById("saveEmail")
-        .addEventListener("click", async () => {
-          const email = document.getElementById("manualEmail").value.trim();
-          if (email) {
-            // Сохраняем напрямую, чтобы не потерялось
-            await chrome.storage.local.set({ userEmail: email });
-
-            // Дополнительно уведомляем background
-            await send({ type: "addAccount", email });
-
-            // Закрываем popup, чтобы при следующем открытии уже был список писем
-            window.close();
-          }
-        });
+      renderManualAccountForm(list);
       return;
     }
 
     for (const acc of accounts) {
-      const email = typeof acc === "string" ? acc : acc.email || acc;
+      const email = typeof acc === "string" ? acc : acc.email || "";
       if (!email) continue;
 
       const block = document.createElement("div");
       block.className = "acc";
 
-      // Заголовок аккаунта: email | [Прочитать все] | [счётчик-линк]
+      let msgs = [];
+      if (Array.isArray(cache[email])) {
+        msgs = cache[email].slice();
+      } else {
+        const foundKey = Object.keys(cache).find(
+          (k) => String(k).toLowerCase() === String(email).toLowerCase()
+        );
+        if (foundKey && Array.isArray(cache[foundKey])) {
+          msgs = cache[foundKey].slice();
+        }
+      }
+
+      const selectedIndices = new Set();
+      const rowEntries = [];
+      let lastClickedIndex = null;
+      let isBusy = false;
+
+      // Заголовок аккаунта: email | [Прочитать выделенное] [Прочитать все] | [счётчик]
       const title = document.createElement("div");
       title.className = "acc-title";
 
@@ -62,50 +60,24 @@ async function refresh() {
       emailEl.textContent = email;
       emailEl.className = "acc-email";
 
-      let msgs = [];
-      if (Array.isArray(cache[email])) msgs = cache[email].slice();
-      else {
-        const foundKey = Object.keys(cache).find(
-          (k) => String(k).toLowerCase() === String(email).toLowerCase()
-        );
-        if (foundKey && Array.isArray(cache[foundKey]))
-          msgs = cache[foundKey].slice();
-        else msgs = [];
-      }
+      const actions = document.createElement("div");
+      actions.className = "acc-actions";
+
+      // Кнопка "Прочитать выделенное"
+      const readSelectedBtn = document.createElement("button");
+      readSelectedBtn.type = "button";
+      readSelectedBtn.textContent = "Прочитать выделенное";
+      readSelectedBtn.title = "Пометить выделенные письма как прочитанные";
+      readSelectedBtn.className = "read-selected-btn";
+      readSelectedBtn.disabled = true;
 
       // Кнопка "Прочитать все"
       const readAllBtn = document.createElement("button");
+      readAllBtn.type = "button";
       readAllBtn.textContent = "Прочитать все";
       readAllBtn.title = "Пометить все непрочитанные как прочитанные";
       readAllBtn.className = "read-all-btn";
       readAllBtn.disabled = !msgs.length;
-      readAllBtn.addEventListener("click", async (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        if (!msgs.length) return;
-
-        const prev = readAllBtn.textContent;
-        readAllBtn.disabled = true;
-        readAllBtn.textContent = "…";
-
-        // оптимистично делаем все строки серыми сразу
-        const rows = block.querySelectorAll(".msg-row");
-        rows.forEach(r => r.classList.add("fading"));
-
-        try {
-          const res = await send({ type: "markRead", email });
-          if (!res?.ok) throw new Error(res?.error || "markRead failed");
-        } catch (e) {
-          console.error("Ошибка markRead:", e);
-          // rollback — убираем серость при ошибке
-          rows.forEach(r => r.classList.remove("fading"));
-          alert("Не удалось пометить все письма прочитанными.");
-        } finally {
-          readAllBtn.disabled = false;
-          readAllBtn.textContent = prev;
-          await refresh();
-        }
-      });
 
       // Счётчик непрочитанных — ссылка на фильтр
       const countEl = document.createElement("a");
@@ -117,10 +89,143 @@ async function refresh() {
       countEl.setAttribute("aria-label", `${msgs.length} непрочитанных`);
       countEl.className = "count-link";
 
+      actions.appendChild(readSelectedBtn);
+      actions.appendChild(readAllBtn);
+
       title.appendChild(emailEl);
-      title.appendChild(readAllBtn);
+      title.appendChild(actions);
       title.appendChild(countEl);
       block.appendChild(title);
+
+      // Встроенный блок ошибок (вместо alert)
+      const errorBanner = document.createElement("div");
+      errorBanner.className = "error-banner";
+      errorBanner.hidden = true;
+      block.appendChild(errorBanner);
+
+      function showError(text) {
+        errorBanner.textContent = text;
+        errorBanner.hidden = false;
+      }
+
+      function clearError() {
+        errorBanner.textContent = "";
+        errorBanner.hidden = true;
+      }
+
+      // Панель "Выделить все" (выровнена по левому столбцу галочек)
+      let selectAllCheckbox = null;
+      let selectAllLabel = null;
+
+      function updateSelectionUI() {
+        const selectedCount = selectedIndices.size;
+
+        if (!isBusy) {
+          readSelectedBtn.textContent =
+            selectedCount > 0
+              ? `Прочитать выделенное (${selectedCount})`
+              : "Прочитать выделенное";
+          readSelectedBtn.disabled = selectedCount === 0;
+        }
+        readSelectedBtn.classList.toggle("has-selection", selectedCount > 0);
+
+        const total = rowEntries.length;
+        if (selectAllCheckbox) {
+          selectAllCheckbox.checked = total > 0 && selectedCount === total;
+          selectAllCheckbox.indeterminate =
+            selectedCount > 0 && selectedCount < total;
+        }
+        if (selectAllLabel) {
+          selectAllLabel.textContent =
+            selectedCount > 0
+              ? `Выбрано: ${selectedCount} из ${total}`
+              : "Выделить все";
+        }
+      }
+
+      function syncRowVisuals() {
+        rowEntries.forEach(({ row, checkbox }, idx) => {
+          const checked = selectedIndices.has(idx);
+          checkbox.checked = checked;
+          row.classList.toggle("selected", checked);
+        });
+        updateSelectionUI();
+      }
+
+      function setBusy(busy) {
+        isBusy = busy;
+        block.classList.toggle("busy", busy);
+        readAllBtn.disabled = busy || !msgs.length;
+        readSelectedBtn.disabled = busy || selectedIndices.size === 0;
+        if (selectAllCheckbox) selectAllCheckbox.disabled = busy;
+        rowEntries.forEach(({ checkbox }) => {
+          checkbox.disabled = busy;
+        });
+        if (!busy) {
+          updateSelectionUI();
+        }
+      }
+
+      // Обработчик "Прочитать выделенное"
+      readSelectedBtn.addEventListener("click", async (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (isBusy || selectedIndices.size === 0) return;
+
+        clearError();
+        const selectedEntries = rowEntries.filter((_, idx) =>
+          selectedIndices.has(idx)
+        );
+        if (!selectedEntries.length) return;
+
+        setBusy(true);
+        readSelectedBtn.textContent = "…";
+        selectedEntries.forEach(({ row }) => row.classList.add("fading"));
+
+        try {
+          const items = selectedEntries.map(({ msg }) => ({
+            id: msg.id || composeId(msg),
+            href: msg.link || buildMessageLink(msg),
+          }));
+
+          const res = await send({ type: "markRead", email, items });
+          if (!res?.ok) throw new Error(res?.error || "markRead failed");
+
+          await refresh();
+        } catch (e) {
+          console.error("Ошибка markRead (выделенные):", e);
+          selectedEntries.forEach(({ row }) => row.classList.remove("fading"));
+          setBusy(false);
+          showError("Не удалось пометить выделенные письма прочитанными.");
+        }
+      });
+
+      // Обработчик "Прочитать все"
+      readAllBtn.addEventListener("click", async (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (isBusy || !msgs.length) return;
+
+        clearError();
+        const prevText = readAllBtn.textContent;
+        setBusy(true);
+        readAllBtn.textContent = "…";
+
+        rowEntries.forEach(({ row }) => row.classList.add("fading"));
+
+        try {
+          const res = await send({ type: "markRead", email });
+          if (!res?.ok) throw new Error(res?.error || "markRead failed");
+
+          await refresh();
+        } catch (e) {
+          console.error("Ошибка markRead (все):", e);
+          rowEntries.forEach(({ row }) => row.classList.remove("fading"));
+          readAllBtn.textContent = prevText;
+          setBusy(false);
+          showError("Не удалось пометить все письма прочитанными.");
+        }
+      });
 
       // Письма
       if (!msgs.length) {
@@ -129,26 +234,98 @@ async function refresh() {
         empty.textContent = "Непрочитанных писем нет";
         block.appendChild(empty);
       } else {
-        for (const m of msgs) {
+        const selectAllRow = document.createElement("div");
+        selectAllRow.className = "select-all-row";
+
+        const selectAllId = `select-all-${email.replace(/[^a-z0-9]/gi, "_")}`;
+
+        selectAllCheckbox = document.createElement("input");
+        selectAllCheckbox.type = "checkbox";
+        selectAllCheckbox.id = selectAllId;
+        selectAllCheckbox.className = "select-all-checkbox";
+        selectAllCheckbox.title = "Выделить или снять выделение со всех писем";
+
+        selectAllLabel = document.createElement("label");
+        selectAllLabel.htmlFor = selectAllId;
+        selectAllLabel.className = "select-all-label";
+        selectAllLabel.textContent = "Выделить все";
+
+        selectAllCheckbox.addEventListener("change", () => {
+          if (isBusy) return;
+          if (selectAllCheckbox.checked) {
+            for (let i = 0; i < rowEntries.length; i++) selectedIndices.add(i);
+          } else {
+            selectedIndices.clear();
+          }
+          lastClickedIndex = null;
+          syncRowVisuals();
+        });
+
+        selectAllRow.appendChild(selectAllCheckbox);
+        selectAllRow.appendChild(selectAllLabel);
+        block.appendChild(selectAllRow);
+
+        msgs.forEach((m) => {
           try {
+            const index = rowEntries.length;
             const row = document.createElement("div");
             row.className = "msg-row";
 
-            // ---- 1) Точка (ОТДЕЛЬНО, НЕ В ССЫЛКЕ) ----
+            // ---- 1) Чекбокс для групповых операций ----
+            const checkbox = document.createElement("input");
+            checkbox.type = "checkbox";
+            checkbox.className = "msg-checkbox";
+            checkbox.title = "Выделить письмо (Shift+клик — выделить диапазон)";
+            checkbox.setAttribute(
+              "aria-label",
+              `Выделить письмо: ${m.subject || m.subj || "(без темы)"}`
+            );
+
+            checkbox.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              if (isBusy) {
+                ev.preventDefault();
+                return;
+              }
+
+              const shouldSelect = checkbox.checked;
+              if (
+                ev.shiftKey &&
+                lastClickedIndex !== null &&
+                lastClickedIndex !== index
+              ) {
+                const start = Math.min(lastClickedIndex, index);
+                const end = Math.max(lastClickedIndex, index);
+                for (let i = start; i <= end; i++) {
+                  if (shouldSelect) selectedIndices.add(i);
+                  else selectedIndices.delete(i);
+                }
+              } else {
+                if (shouldSelect) selectedIndices.add(index);
+                else selectedIndices.delete(index);
+              }
+
+              lastClickedIndex = index;
+              syncRowVisuals();
+            });
+
+            // ---- 2) Точка (быстрая пометка одного письма) ----
             const dot = document.createElement("span");
             dot.textContent = "•";
             dot.title = "Пометить как прочитанное";
             dot.className = "msg-dot";
 
-            // обработчик клика ТОЛЬКО по точке
             dot.addEventListener("click", async (ev) => {
               ev.preventDefault();
               ev.stopPropagation();
+              if (isBusy) return;
 
-              const id = composeId(m);
+              const id = m.id || composeId(m);
               if (!id) return;
 
-              row.classList.add("fading"); // оптимистичное затухание
+              clearError();
+              setBusy(true);
+              row.classList.add("fading");
 
               try {
                 const res = await send({
@@ -163,18 +340,20 @@ async function refresh() {
                 await refresh();
               } catch (e) {
                 console.error("Ошибка пометки:", e);
-                row.classList.remove("fading"); // rollback
-                alert("Не удалось пометить письмо прочитанным");
+                row.classList.remove("fading");
+                setBusy(false);
+                showError("Не удалось пометить письмо прочитанным.");
               }
             });
 
-            // ---- 2) Ссылка ТОЛЬКО на текст ----
+            // ---- 3) Ссылка ТОЛЬКО на текст ----
             const link = document.createElement("a");
             link.href = m.link || buildMessageLink(m);
             link.target = "_blank";
+            link.rel = "noopener noreferrer";
             link.className = "msg-link";
 
-            // ---- 3) Блок "от кого" ----
+            // ---- 4) Блок "от кого" ----
             const senderBlock = document.createElement("div");
             senderBlock.className = "msg-sender-block";
 
@@ -184,7 +363,7 @@ async function refresh() {
 
             senderBlock.appendChild(fromName);
 
-            // ---- 4) Тема ----
+            // ---- 5) Тема ----
             const subj = document.createElement("div");
             subj.textContent = m.subject || m.subj || "(без темы)";
             subj.className = "msg-subj";
@@ -193,14 +372,18 @@ async function refresh() {
             link.appendChild(senderBlock);
             link.appendChild(subj);
 
+            row.appendChild(checkbox);
             row.appendChild(dot);
             row.appendChild(link);
 
             block.appendChild(row);
+            rowEntries.push({ msg: m, row, checkbox, dot });
           } catch (e) {
             console.warn("Ошибка при рендере письма:", e);
           }
-        }
+        });
+
+        updateSelectionUI();
       }
 
       list.appendChild(block);
@@ -208,44 +391,51 @@ async function refresh() {
   } catch (e) {
     console.error("Ошибка в refresh():", e);
     const list = document.getElementById("list");
-    if (list) list.innerHTML = `<div class="empty">Ошибка: ${String(e)}</div>`;
+    if (list) {
+      list.innerHTML = "";
+      const errEl = document.createElement("div");
+      errEl.className = "empty";
+      errEl.textContent = `Ошибка: ${String(e?.message || e)}`;
+      list.appendChild(errEl);
+    }
   }
 }
 
-// ✅ НОВАЯ ФУНКЦИЯ: ждём, пока кэш обновится
-async function waitForCacheUpdate(email, oldCount, maxWait = 5000) {
-  const startTime = Date.now();
+function renderManualAccountForm(list) {
+  const wrap = document.createElement("div");
+  wrap.className = "manual-form";
 
-  while (Date.now() - startTime < maxWait) {
-    await new Promise((resolve) => setTimeout(resolve, 100));
+  const label = document.createElement("div");
+  label.className = "empty";
+  label.textContent = "Аккаунт не найден. Введите email:";
 
-    const state = await send({ type: "getState" });
-    const cache =
-      state.cache || state.lastMessages || state.last_messages || {};
+  const input = document.createElement("input");
+  input.type = "email";
+  input.id = "manualEmail";
+  input.placeholder = "user@mail.ru";
 
-    let currentMsgs = [];
-    if (Array.isArray(cache[email])) {
-      currentMsgs = cache[email];
-    } else {
-      const foundKey = Object.keys(cache).find(
-        (k) => String(k).toLowerCase() === String(email).toLowerCase()
-      );
-      if (foundKey && Array.isArray(cache[foundKey])) {
-        currentMsgs = cache[foundKey];
-      }
-    }
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.id = "saveEmail";
+  btn.textContent = "Сохранить";
 
-    // Если количество писем уменьшилось - обновление произошло
-    if (currentMsgs.length < oldCount) {
-      console.log(
-        `Кэш обновлён: было ${oldCount}, стало ${currentMsgs.length}`
-      );
-      return true;
-    }
+  async function submitEmail() {
+    const email = input.value.trim();
+    if (!email) return;
+    btn.disabled = true;
+    await send({ type: "addAccount", email });
+    window.close();
   }
 
-  console.warn("Таймаут ожидания обновления кэша");
-  return false;
+  btn.addEventListener("click", submitEmail);
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") submitEmail();
+  });
+
+  wrap.appendChild(label);
+  wrap.appendChild(input);
+  wrap.appendChild(btn);
+  list.appendChild(wrap);
 }
 
 // ---- Вспомогательные функции ----
@@ -300,23 +490,16 @@ function composeId(m) {
   const id = m.id || m.mid || m.message_id || m.msgid || "";
   const sid = String(id || "").trim();
 
-  console.log("composeId вызван для:", { fid, id: sid, исходное: m });
-
   if (!sid) {
     console.warn("composeId: пустой ID письма");
     return "";
   }
 
-  // Если ID уже содержит двоеточие - возвращаем как есть
   if (sid.includes(":")) {
-    console.log("composeId результат (с двоеточием):", sid);
     return sid;
   }
 
-  // Иначе формируем fid:id
-  const result = fid ? `${fid}:${sid}` : sid;
-  console.log("composeId результат:", result);
-  return result;
+  return fid ? `${fid}:${sid}` : sid;
 }
 
 // Применяем normalizeFrom ко всем письмам после загрузки (страховка кэша)
@@ -338,10 +521,8 @@ async function updateCache() {
       await new Promise((resolve) =>
         chrome.storage.local.set({ [LAST_MESSAGES_KEY]: cache }, resolve)
       );
-    } catch (e) {}
+    } catch (_) {}
   } catch (e) {
     console.warn("updateCache error:", e);
   }
 }
-
-updateCache().then(refresh);

@@ -1,0 +1,83 @@
+/* Снимает визуальную блокировку с писем llc_locked на e.mail.ru */
+.llc.llc_locked .llc__tint {
+  display: none !important;
+}
+
+.llc.llc_locked {
+  cursor: pointer !important;
+  opacity: 1 !important;
+  pointer-events: auto !important;
+}
+
+.llc.llc_locked .llc__container,
+.llc.llc_locked .llc__content,
+.llc.llc_locked .llc__item,
+.llc.llc_locked .llc__avatar,
+.llc.llc_locked .llc__read-status {
+  opacity: 1 !important;
+  pointer-events: auto !important;
+}
+
+/* Скрываем иконку замка внутри аватара заблокированного письма */
+.llc.llc_locked .ll-av__img_lock > * {
+  display: none !important;
+}
+
+/* Реальный аватар отправителя (из React/Filin) */
+.llc.llc_locked .ll-av__img_lock[data-mr-avatar="img"] {
+  background-color: transparent !important;
+  background-image: var(--mr-av-img) !important;
+  background-size: cover !important;
+  background-position: center !important;
+  background-repeat: no-repeat !important;
+}
+
+/* Аватар с буквой отправителя (в стиле Mail.ru, если картинки нет) */
+.llc.llc_locked .ll-av__img_lock[data-mr-avatar="initial"] {
+  background-image: none !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+
+.llc.llc_locked .ll-av__img_lock[data-mr-avatar="initial"]::after {
+  content: attr(data-mr-initial);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+  text-transform: uppercase;
+  user-select: none;
+}
+
+.llc.llc_locked .ll-av__img_lock[data-mr-avatar="initial"][data-mr-av-idx="0"] {
+  background-color: #ffd166 !important;
+  color: #2c2d2e !important;
+}
+.llc.llc_locked .ll-av__img_lock[data-mr-avatar="initial"][data-mr-av-idx="1"] {
+  background-color: #8ecae6 !important;
+  color: #1d3557 !important;
+}
+.llc.llc_locked .ll-av__img_lock[data-mr-avatar="initial"][data-mr-av-idx="2"] {
+  background-color: #b7e4c7 !important;
+  color: #1b4332 !important;
+}
+.llc.llc_locked .ll-av__img_lock[data-mr-avatar="initial"][data-mr-av-idx="3"] {
+  background-color: #ffadad !important;
+  color: #590d22 !important;
+}
+.llc.llc_locked .ll-av__img_lock[data-mr-avatar="initial"][data-mr-av-idx="4"] {
+  background-color: #cdb4db !important;
+  color: #3c096c !important;
+}
+.llc.llc_locked .ll-av__img_lock[data-mr-avatar="initial"][data-mr-av-idx="5"] {
+  background-color: #f4a261 !important;
+  color: #2c2d2e !important;
+}
+.llc.llc_locked .ll-av__img_lock[data-mr-avatar="initial"][data-mr-av-idx="6"] {
+  background-color: #a8dadc !important;
+  color: #1d3557 !important;
+}
+.llc.llc_locked .ll-av__img_lock[data-mr-avatar="initial"][data-mr-av-idx="7"] {
+  background-color: #90dbf4 !important;
+  color: #1d3557 !important;
+}

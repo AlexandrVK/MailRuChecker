@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "MailRU Checker",
   "description": "Отображение количества непрочитанных сообщений в почтовом ящике Mail.ru",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "icons": {
     "16": "img/16_activ.png",
     "48": "img/48_activ.png",
@@ -16,14 +16,44 @@
   "permissions": [
     "alarms",
     "storage",
-    "cookies",
-	"tabs",
+    "tabs",
     "scripting"
   ],
   "host_permissions": [
     "https://e.mail.ru/*",
     "https://mailru-checker-api.e.mail.ru/*",
     "https://portal.mail.ru/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://e.mail.ru/*"
+      ],
+      "css": [
+        "content_unlock.css"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://e.mail.ru/*"
+      ],
+      "js": [
+        "content_config_patch.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://e.mail.ru/*"
+      ],
+      "js": [
+        "content_unlock.js"
+      ],
+      "run_at": "document_idle",
+      "world": "MAIN"
+    }
   ],
   "background": {
     "service_worker": "background.js"

@@ -1,8 +1,5 @@
-// background.js (MV3 service worker) — Mail.ru Checker v1.0.1
-// ✔ отображает точное число непрочитанных писем (бейдж и активные иконки)
-// ✔ формирует прямые ссылки на письма (fid/id формат)
-// ✔ помечает 1 письмо, выделенные письма и все письма напрямую через API e.mail.ru/api/v1/messages/marks
-// ✔ автоматический резервный fallback на скрытую вкладку, если Mail.ru изменит схему API
+// background.js (MV3 service worker) — Mail.ru Checker v1.1.0
+importScripts("api_learner.js");
 
 const POLL_PERIOD_MINUTES = 0.5;         // минимум для chrome.alarms в Chrome 120+ (30 сек)
 const WEB_TOKEN_TTL_MS = 10 * 60 * 1000; // 10 минут кэша веб-токена
@@ -12,10 +9,70 @@ const WAIT_PANEL_MS = 10000;             // ожидание панели "Вы�
 
 const ACCOUNTS_KEY = "accounts";
 const LAST_MESSAGES_KEY = "lastMessages";
+const LEARNED_API_PROFILE_KEY = "learnedApiProfile";
 const DNR_API_HEADERS_RULE_ID = 1001;
+
+const FALLBACK_BUNDLED_PROFILE = {
+  schemaVersion: 1,
+  mark: {
+    method: "POST",
+    url: "https://e.mail.ru/api/v1/messages/marks",
+    query: {},
+    headers: {
+      accept: "application/json, text/plain, */*",
+      "content-type": "application/x-www-form-urlencoded",
+      "x-request-id": "{{UUID}}",
+    },
+    bodyFormat: "form",
+    body: {
+      marks: {
+        __jsonString: true,
+        value: {
+          __repeatByFolder: {
+            name: "unread",
+            unset: "{{IDS}}",
+            folder: "{{FOLDER_NUM}}",
+          },
+        },
+      },
+      email: "{{EMAIL}}",
+      htmlencoded: "false",
+      token: "{{TOKEN}}",
+    },
+    successStatusPath: ["status"],
+    successStatusValue: 200,
+  },
+  search: {
+    method: "GET",
+    url: "https://e.mail.ru/api/v1/messages/search",
+    query: {
+      flags: '{"unread":true}',
+      in_excluded_folders: "false",
+      offset: "0",
+      limit: "{{LIMIT}}",
+      extra_suggest_search: "false",
+      with_threads: "false",
+      all_attaches: "false",
+      new_search: "false",
+      email: "{{EMAIL}}",
+      htmlencoded: "false",
+      token: "{{TOKEN}}",
+      _: "{{TS}}",
+    },
+    headers: {
+      accept: "application/json, text/plain, */*",
+      "x-request-id": "{{UUID}}",
+    },
+    messagesPath: ["body", "messages"],
+    totalPath: ["body", "found", "count"],
+    idField: "id",
+    folderField: "folder",
+  },
+};
 
 let activePollPromise = null;
 let dnrRuleReady = false;
+let bundledProfileCache = null;
 const webTokenCache = new Map(); // emailLower -> { token, ts }
 
 function ensureAlarm() {
@@ -25,7 +82,7 @@ function ensureAlarm() {
   });
 }
 
-// Гарантирует заголовки Origin/Referer при прямых запросах расширения к e.mail.ru/api/v1/*
+// Гарантирует заголовки Origin/Referer при прямых запросах расширения к e.mail.ru/api/*
 async function ensureApiHeaderRule() {
   if (dnrRuleReady || !chrome.declarativeNetRequest?.updateSessionRules) {
     return;
@@ -53,7 +110,7 @@ async function ensureApiHeaderRule() {
             ],
           },
           condition: {
-            urlFilter: "||e.mail.ru/api/v1/",
+            urlFilter: "||e.mail.ru/api/",
             excludedInitiatorDomains: ["mail.ru"],
             resourceTypes: ["xmlhttprequest", "other"],
           },
@@ -66,16 +123,96 @@ async function ensureApiHeaderRule() {
   }
 }
 
+async function loadBundledApiProfile() {
+  if (bundledProfileCache) return bundledProfileCache;
+  try {
+    const res = await fetch(chrome.runtime.getURL("api_profile.json"));
+    if (res.ok) {
+      const parsed = await res.json();
+      if (parsed && typeof parsed === "object" && parsed.mark) {
+        bundledProfileCache = MailRuApiLearner.stripRuntimeMeta(parsed);
+        return bundledProfileCache;
+      }
+    }
+  } catch (e) {
+    console.warn("loadBundledApiProfile warning:", e);
+  }
+  bundledProfileCache = MailRuApiLearner.stripRuntimeMeta(
+    FALLBACK_BUNDLED_PROFILE
+  );
+  return bundledProfileCache;
+}
+
+async function getApiProfileState() {
+  const bundled = await loadBundledApiProfile();
+  const stored = await chrome.storage.local.get(LEARNED_API_PROFILE_KEY);
+  const rawLearned = stored?.[LEARNED_API_PROFILE_KEY] || null;
+  const learned = rawLearned
+    ? MailRuApiLearner.stripRuntimeMeta(rawLearned)
+    : null;
+
+  if (learned && MailRuApiLearner.profilesAreEqual(learned, bundled)) {
+    // Пользователь уже перенёс обновлённый api_profile.json в папку проекта
+    chrome.storage.local.remove(LEARNED_API_PROFILE_KEY).catch(() => {});
+    return { bundled, learned: null, hasUpdate: false };
+  }
+
+  return {
+    bundled,
+    learned,
+    hasUpdate: Boolean(learned),
+  };
+}
+
+async function getProfilesToTry() {
+  const { bundled, learned } = await getApiProfileState();
+  const list = [];
+  if (learned) list.push({ source: "learned", profile: learned });
+  list.push({ source: "bundled", profile: bundled });
+  return list;
+}
+
+async function learnAndSaveApiProfile(captures, { email, targetIds }) {
+  try {
+    if (!Array.isArray(captures) || !captures.length) return false;
+    const { bundled, learned } = await getApiProfileState();
+    const baseProfile = learned || bundled;
+    const nextProfile = MailRuApiLearner.learnProfileFromCaptures(
+      captures,
+      baseProfile,
+      { email, targetIds }
+    );
+    if (!nextProfile) return false;
+
+    const cleanNext = MailRuApiLearner.stripRuntimeMeta(nextProfile);
+    if (MailRuApiLearner.profilesAreEqual(cleanNext, bundled)) {
+      await chrome.storage.local.remove(LEARNED_API_PROFILE_KEY);
+      return false;
+    }
+
+    await chrome.storage.local.set({
+      [LEARNED_API_PROFILE_KEY]: cleanNext,
+    });
+    return true;
+  } catch (e) {
+    console.warn("learnAndSaveApiProfile warning:", e);
+    return false;
+  }
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   chrome.storage.local.remove("snifferLogs").catch(() => {});
+  bundledProfileCache = null;
   ensureApiHeaderRule();
   ensureAlarm();
+  getApiProfileState().catch(() => {});
   pollAll();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   ensureApiHeaderRule();
   ensureAlarm();
+  getApiProfileState().catch(() => {});
   pollAll();
 });
 
@@ -285,13 +422,6 @@ async function withWebToken(email, operation) {
   throw lastError;
 }
 
-function makeRequestId() {
-  try {
-    if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
-  } catch {}
-  return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
-
 function normalizeFrom(m) {
   const f = m.correspondents?.from?.[0] || m.from || m.sender;
   if (!f) return "";
@@ -382,7 +512,7 @@ async function fetchUnreadList(email) {
   return { count, messages: list };
 }
 
-// ---------------- DIRECT API MARK READ (основной способ) ----------------
+// ---------------- DIRECT API MARK READ (по профилю api_profile.json / learned) ----------------
 
 function parseCleanMessageId(item) {
   const rawId = String(item?.id || "").trim();
@@ -436,30 +566,18 @@ function parseFolderId(item) {
   return null;
 }
 
-async function fetchUnreadViaSearchApi(email, token, limit = 50) {
-  const params = new URLSearchParams({
-    flags: JSON.stringify({ unread: true }),
-    in_excluded_folders: "false",
-    offset: "0",
-    limit: String(limit),
-    extra_suggest_search: "false",
-    with_threads: "false",
-    all_attaches: "false",
-    new_search: "false",
+async function executeSearchByProfile(profile, email, token, limit = 50) {
+  const searchTpl = profile?.search;
+  const req = MailRuApiLearner.renderSearchRequest(searchTpl, {
     email,
-    htmlencoded: "false",
     token,
-    _: String(Date.now()),
+    limit,
   });
 
-  const url = `https://e.mail.ru/api/v1/messages/search?${params.toString()}`;
-  const r = await fetch(url, {
-    method: "GET",
+  const r = await fetch(req.url, {
+    method: req.method,
     credentials: "include",
-    headers: {
-      Accept: "application/json, text/plain, */*",
-      "X-Request-Id": makeRequestId(),
-    },
+    headers: req.headers,
   });
 
   if (r.status === 400 || r.status === 401 || r.status === 403) {
@@ -483,28 +601,45 @@ async function fetchUnreadViaSearchApi(email, token, limit = 50) {
     throw new Error(`search API status ${j.status}`);
   }
 
-  const messages = Array.isArray(j?.body?.messages) ? j.body.messages : [];
-  const totalFound = Number(j?.body?.found?.count ?? messages.length);
-  return { messages, totalFound };
+  const rawMessages = MailRuApiLearner.getByPath(
+    j,
+    searchTpl.messagesPath || ["body", "messages"]
+  );
+  const messages = Array.isArray(rawMessages) ? rawMessages : [];
+  const totalRaw = searchTpl.totalPath
+    ? MailRuApiLearner.getByPath(j, searchTpl.totalPath)
+    : undefined;
+  const totalFound = Number.isFinite(Number(totalRaw))
+    ? Number(totalRaw)
+    : messages.length;
+
+  const idField = searchTpl.idField || "id";
+  const folderField = searchTpl.folderField || "folder";
+
+  return {
+    messages: messages.map((m) => ({
+      id: String(m?.[idField] ?? m?.id ?? "").trim(),
+      folder: Number.isFinite(Number(m?.[folderField] ?? m?.folder))
+        ? Number(m?.[folderField] ?? m?.folder)
+        : 0,
+    })),
+    totalFound,
+  };
 }
 
-async function postMessageMarks(email, token, marksPayload) {
-  const body = new URLSearchParams({
-    marks: JSON.stringify(marksPayload),
+async function executeMarkByProfile(profile, email, token, entries) {
+  const markTpl = profile?.mark;
+  const req = MailRuApiLearner.renderMarkRequest(markTpl, {
     email,
-    htmlencoded: "false",
     token,
+    entries,
   });
 
-  const r = await fetch("https://e.mail.ru/api/v1/messages/marks", {
-    method: "POST",
+  const r = await fetch(req.url, {
+    method: req.method,
     credentials: "include",
-    headers: {
-      Accept: "application/json, text/plain, */*",
-      "Content-Type": "application/x-www-form-urlencoded",
-      "X-Request-Id": makeRequestId(),
-    },
-    body: body.toString(),
+    headers: req.headers,
+    body: req.body,
   });
 
   if (r.status === 400 || r.status === 401 || r.status === 403) {
@@ -524,33 +659,22 @@ async function postMessageMarks(email, token, marksPayload) {
     err.isAuthError = true;
     throw err;
   }
-  if (j?.status !== 200) {
+
+  if (Array.isArray(markTpl.successStatusPath) && markTpl.successStatusPath.length) {
+    const actual = MailRuApiLearner.getByPath(j, markTpl.successStatusPath);
+    const expected = markTpl.successStatusValue ?? 200;
+    if (actual !== expected) {
+      throw new Error(
+        `marks API unexpected status ${actual}: ${JSON.stringify(j?.body || j)}`
+      );
+    }
+  } else if (typeof j?.status === "number" && (j.status < 200 || j.status >= 300)) {
     throw new Error(
-      `marks API status ${j?.status}: ${JSON.stringify(j?.body || j)}`
+      `marks API status ${j.status}: ${JSON.stringify(j?.body || j)}`
     );
   }
 
   return j;
-}
-
-function groupMarksByFolder(entries) {
-  const byFolder = new Map();
-  for (const { id, folder } of entries) {
-    if (!id) continue;
-    const f = Number.isFinite(folder) ? folder : 0;
-    if (!byFolder.has(f)) byFolder.set(f, new Set());
-    byFolder.get(f).add(String(id));
-  }
-
-  const marks = [];
-  for (const [folder, idSet] of byFolder.entries()) {
-    marks.push({
-      name: "unread",
-      unset: Array.from(idSet),
-      folder,
-    });
-  }
-  return marks;
 }
 
 async function resolveAccountEmail(preferredEmail) {
@@ -569,47 +693,60 @@ async function markMessagesReadViaApi(email, items) {
     throw new Error("Не указан email аккаунта");
   }
 
-  const parsed = (Array.isArray(items) ? items : [])
+  const baseEntries = (Array.isArray(items) ? items : [])
     .map((item) => ({
       id: parseCleanMessageId(item),
       folder: parseFolderId(item),
     }))
     .filter((x) => Boolean(x.id));
 
-  if (!parsed.length) {
+  if (!baseEntries.length) {
     throw new Error("Не удалось определить идентификаторы писем");
   }
 
-  return withWebToken(resolvedEmail, async (token) => {
-    // Если у части писем не известен номер папки — подтягиваем точные folder из search API
-    if (parsed.some((x) => x.folder === null)) {
-      const { messages } = await fetchUnreadViaSearchApi(
-        resolvedEmail,
-        token,
-        100
-      );
-      const folderById = new Map();
-      for (const m of messages) {
-        if (m?.id && m?.folder != null) {
-          const n = Number(m.folder);
-          if (Number.isFinite(n)) folderById.set(String(m.id), n);
-        }
-      }
-      for (const x of parsed) {
-        if (x.folder === null) {
-          x.folder = folderById.has(x.id) ? folderById.get(x.id) : 0;
-        }
-      }
-    }
+  const candidates = await getProfilesToTry();
+  let lastError = null;
 
-    const marksPayload = groupMarksByFolder(parsed);
-    const resp = await postMessageMarks(resolvedEmail, token, marksPayload);
-    return {
-      via: "api",
-      marked: Array.isArray(resp?.body) ? resp.body.length : parsed.length,
-      total: parsed.length,
-    };
-  });
+  for (const { source, profile } of candidates) {
+    try {
+      return await withWebToken(resolvedEmail, async (token) => {
+        const parsed = baseEntries.map((x) => ({ ...x }));
+        if (parsed.some((x) => x.folder === null)) {
+          const { messages } = await executeSearchByProfile(
+            profile,
+            resolvedEmail,
+            token,
+            100
+          );
+          const folderById = new Map();
+          for (const m of messages) {
+            if (m.id) folderById.set(m.id, m.folder);
+          }
+          for (const x of parsed) {
+            if (x.folder === null) {
+              x.folder = folderById.has(x.id) ? folderById.get(x.id) : 0;
+            }
+          }
+        }
+
+        const resp = await executeMarkByProfile(
+          profile,
+          resolvedEmail,
+          token,
+          parsed
+        );
+        return {
+          via: `api:${source}`,
+          marked: Array.isArray(resp?.body) ? resp.body.length : parsed.length,
+          total: parsed.length,
+        };
+      });
+    } catch (e) {
+      lastError = e;
+    }
+  }
+
+  throw lastError || new Error("markMessagesReadViaApi failed");
 }
 
 async function markAllReadViaApi(email) {
@@ -618,45 +755,53 @@ async function markAllReadViaApi(email) {
     throw new Error("Не указан email аккаунта");
   }
 
-  return withWebToken(resolvedEmail, async (token) => {
-    let totalMarked = 0;
-    const maxBatches = 10;
+  const candidates = await getProfilesToTry();
+  let lastError = null;
 
-    for (let batch = 0; batch < maxBatches; batch++) {
-      const { messages, totalFound } = await fetchUnreadViaSearchApi(
-        resolvedEmail,
-        token,
-        50
-      );
+  for (const { source, profile } of candidates) {
+    try {
+      return await withWebToken(resolvedEmail, async (token) => {
+        let totalMarked = 0;
+        const maxBatches = 10;
 
-      if (!messages.length) break;
+        for (let batch = 0; batch < maxBatches; batch++) {
+          const { messages, totalFound } = await executeSearchByProfile(
+            profile,
+            resolvedEmail,
+            token,
+            50
+          );
 
-      const entries = messages
-        .map((m) => ({
-          id: String(m?.id || "").trim(),
-          folder: Number.isFinite(Number(m?.folder)) ? Number(m.folder) : 0,
-        }))
-        .filter((x) => Boolean(x.id));
+          const entries = messages.filter((x) => Boolean(x.id));
+          if (!entries.length) break;
 
-      if (!entries.length) break;
+          const resp = await executeMarkByProfile(
+            profile,
+            resolvedEmail,
+            token,
+            entries
+          );
+          const doneInBatch = Array.isArray(resp?.body)
+            ? resp.body.length
+            : entries.length;
+          totalMarked += doneInBatch;
 
-      const marksPayload = groupMarksByFolder(entries);
-      const resp = await postMessageMarks(resolvedEmail, token, marksPayload);
-      const doneInBatch = Array.isArray(resp?.body)
-        ? resp.body.length
-        : entries.length;
-      totalMarked += doneInBatch;
+          if (messages.length < 50 || totalFound <= messages.length) {
+            break;
+          }
+        }
 
-      if (messages.length < 50 || totalFound <= messages.length) {
-        break;
-      }
+        return { via: `api:${source}`, marked: totalMarked };
+      });
+    } catch (e) {
+      lastError = e;
     }
+  }
 
-    return { via: "api", marked: totalMarked };
-  });
+  throw lastError || new Error("markAllReadViaApi failed");
 }
 
-// ---------------- FALLBACK MARK READ (скрытая вкладка на случай смены API) ----------------
+// ---------------- FALLBACK MARK READ + AUTO-LEARN (скрытая вкладка) ----------------
 
 function waitForTabLoad(tabId, timeoutMs = 15000) {
   return new Promise((resolve) => {
@@ -717,6 +862,218 @@ async function openHiddenTab(url) {
   } catch {}
 
   return tab.id;
+}
+
+// Одноразовый перехватчик fetch/XHR строго внутри временной скрытой вкладки (world: MAIN)
+async function installTabApiRecorder(tabId) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: () => {
+        if (window.__mrApiLearnerInstalled) return;
+        window.__mrApiLearnerInstalled = true;
+        window.__mrApiLearnerCaptures = [];
+
+        const MAX_CAPTURES = 40;
+        const MAX_BODY = 16000;
+        const MAX_RESP = 64000;
+        const IGNORE_RE =
+          /xray|radar|counter|pixel|sentry|adman|filin\.mail\.ru|\.(png|jpe?g|gif|webp|svg|ico|woff2?|css|js)(\?|$)/i;
+
+        function shouldRecord(url, method) {
+          if (!url || IGNORE_RE.test(url)) return false;
+          let u;
+          try {
+            u = new URL(url, location.href);
+          } catch {
+            return false;
+          }
+          if (!/(^|\.)mail\.ru$/i.test(u.hostname)) return false;
+          if (!/\/api\//i.test(u.pathname)) return false;
+          const m = String(method || "GET").toUpperCase();
+          return m !== "GET" || /search|unread|status|message|thread/i.test(u.pathname + u.search);
+        }
+
+        function pushCapture(item) {
+          if (window.__mrApiLearnerCaptures.length >= MAX_CAPTURES) return;
+          window.__mrApiLearnerCaptures.push(item);
+        }
+
+        function serializeBodySync(body) {
+          if (body == null) return "";
+          if (typeof body === "string") return body.slice(0, MAX_BODY);
+          if (body instanceof URLSearchParams) {
+            return body.toString().slice(0, MAX_BODY);
+          }
+          if (typeof FormData !== "undefined" && body instanceof FormData) {
+            const sp = new URLSearchParams();
+            body.forEach((v, k) => {
+              if (typeof v === "string") sp.append(k, v);
+            });
+            return sp.toString().slice(0, MAX_BODY);
+          }
+          return "";
+        }
+
+        function collectHeaders(h) {
+          const out = {};
+          if (!h) return out;
+          try {
+            if (h instanceof Headers) {
+              h.forEach((v, k) => {
+                out[k.toLowerCase()] = String(v);
+              });
+            } else if (Array.isArray(h)) {
+              for (const pair of h) {
+                if (Array.isArray(pair) && pair.length >= 2) {
+                  out[String(pair[0]).toLowerCase()] = String(pair[1]);
+                }
+              }
+            } else if (typeof h === "object") {
+              for (const [k, v] of Object.entries(h)) {
+                out[k.toLowerCase()] = String(v);
+              }
+            }
+          } catch {}
+          return out;
+        }
+
+        const origFetch = window.fetch;
+        if (typeof origFetch === "function") {
+          window.fetch = function (input, init) {
+            let url = "";
+            let method = "GET";
+            let headers = {};
+            let body = "";
+            try {
+              if (typeof input === "string") url = input;
+              else if (input instanceof URL) url = input.href;
+              else if (input && typeof input === "object") {
+                url = input.url || "";
+                if (input.method) method = input.method;
+                if (input.headers) headers = collectHeaders(input.headers);
+              }
+              if (init && typeof init === "object") {
+                if (init.method) method = init.method;
+                if (init.headers) {
+                  headers = { ...headers, ...collectHeaders(init.headers) };
+                }
+                if ("body" in init) body = serializeBodySync(init.body);
+              }
+            } catch {}
+
+            const absUrl = (() => {
+              try {
+                return new URL(url, location.href).href;
+              } catch {
+                return url;
+              }
+            })();
+            const rec = shouldRecord(absUrl, method);
+            const p = origFetch.apply(this, arguments);
+            if (!rec) return p;
+
+            p.then(async (resp) => {
+              let responseText = "";
+              try {
+                responseText = (await resp.clone().text()).slice(0, MAX_RESP);
+              } catch {}
+              pushCapture({
+                method: String(method || "GET").toUpperCase(),
+                url: absUrl,
+                headers,
+                body,
+                status: resp.status,
+                response: responseText,
+              });
+            }).catch(() => {});
+
+            return p;
+          };
+        }
+
+        const origOpen = XMLHttpRequest.prototype.open;
+        const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+        const origSend = XMLHttpRequest.prototype.send;
+
+        XMLHttpRequest.prototype.open = function (method, url) {
+          this.__mrLearn = {
+            method: String(method || "GET").toUpperCase(),
+            url: String(url || ""),
+            headers: {},
+          };
+          return origOpen.apply(this, arguments);
+        };
+
+        XMLHttpRequest.prototype.setRequestHeader = function (name, val) {
+          if (this.__mrLearn) {
+            this.__mrLearn.headers[String(name).toLowerCase()] = String(val);
+          }
+          return origSetHeader.apply(this, arguments);
+        };
+
+        XMLHttpRequest.prototype.send = function (body) {
+          const meta = this.__mrLearn;
+          if (meta) {
+            const absUrl = (() => {
+              try {
+                return new URL(meta.url, location.href).href;
+              } catch {
+                return meta.url;
+              }
+            })();
+            if (shouldRecord(absUrl, meta.method)) {
+              const serialized = serializeBodySync(body);
+              this.addEventListener("loadend", () => {
+                let responseText = "";
+                try {
+                  if (!this.responseType || this.responseType === "text") {
+                    responseText = String(this.responseText || "").slice(
+                      0,
+                      MAX_RESP
+                    );
+                  } else if (this.responseType === "json" && this.response != null) {
+                    responseText = JSON.stringify(this.response).slice(
+                      0,
+                      MAX_RESP
+                    );
+                  }
+                } catch {}
+                pushCapture({
+                  method: meta.method,
+                  url: absUrl,
+                  headers: meta.headers,
+                  body: serialized,
+                  status: this.status,
+                  response: responseText,
+                });
+              });
+            }
+          }
+          return origSend.apply(this, arguments);
+        };
+      },
+    });
+  } catch (e) {
+    console.warn("installTabApiRecorder warning:", e);
+  }
+}
+
+async function collectTabApiCaptures(tabId) {
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: () =>
+        Array.isArray(window.__mrApiLearnerCaptures)
+          ? window.__mrApiLearnerCaptures
+          : [],
+    });
+    return Array.isArray(res?.[0]?.result) ? res[0].result : [];
+  } catch {
+    return [];
+  }
 }
 
 function waitForSelector(tabId, selector, timeout = 10000) {
@@ -806,7 +1163,7 @@ function extractMessageIds(item) {
   return Array.from(candidates).filter(Boolean);
 }
 
-async function markMessagesReadViaTab(items) {
+async function markMessagesReadViaTab(items, email) {
   const targets = (Array.isArray(items) ? items : [])
     .map((item) => extractMessageIds(item))
     .filter((ids) => ids.length > 0);
@@ -815,10 +1172,12 @@ async function markMessagesReadViaTab(items) {
     throw new Error("Не удалось определить идентификаторы писем для пометки");
   }
 
+  const resolvedEmail = await resolveAccountEmail(email);
   const tabId = await openHiddenTab("https://e.mail.ru/search/?q_read=1");
 
   try {
     await waitForSelector(tabId, "a.llc", WAIT_LETTERS_MS);
+    await installTabApiRecorder(tabId);
 
     const execRes = await exec(
       tabId,
@@ -904,6 +1263,7 @@ async function markMessagesReadViaTab(items) {
 
         let marked = 0;
         let alreadyRead = 0;
+        const clickedIds = [];
 
         async function processVisible() {
           for (const item of remaining) {
@@ -913,6 +1273,8 @@ async function markMessagesReadViaTab(items) {
 
             const dot = row.querySelector('aside[title="Пометить прочитанным"]');
             if (dot) {
+              const rowDataId = row.getAttribute("data-id") || item.candidates[0];
+              if (rowDataId) clickedIds.push(rowDataId);
               row.scrollIntoView({ block: "center" });
               rc(dot);
               item.done = true;
@@ -954,6 +1316,7 @@ async function markMessagesReadViaTab(items) {
           alreadyRead,
           total: remaining.length,
           notFound,
+          clickedIds,
         };
       },
       [targets]
@@ -969,6 +1332,18 @@ async function markMessagesReadViaTab(items) {
     }
 
     await new Promise((r) => setTimeout(r, MARK_READ_DELAY_MS));
+
+    // Анализируем перехваченный запрос и при необходимости обновляем профиль API
+    const captures = await collectTabApiCaptures(tabId);
+    const targetIds = [
+      ...(result.clickedIds || []),
+      ...targets.flat(),
+    ];
+    await learnAndSaveApiProfile(captures, {
+      email: resolvedEmail,
+      targetIds,
+    });
+
     return result;
   } finally {
     try {
@@ -977,11 +1352,24 @@ async function markMessagesReadViaTab(items) {
   }
 }
 
-async function markAllReadViaTab(url) {
+async function markAllReadViaTab(url, email) {
+  const resolvedEmail = await resolveAccountEmail(email);
   const tabId = await openHiddenTab(url);
 
   try {
     await waitForSelector(tabId, "a.llc", WAIT_LETTERS_MS);
+    await installTabApiRecorder(tabId);
+
+    // Собираем ID видимых непрочитанных писем для точного сопоставления в анализаторе
+    const idsRes = await exec(tabId, () =>
+      Array.from(document.querySelectorAll("a.llc"))
+        .map((row) => row.getAttribute("data-id") || "")
+        .filter(Boolean)
+    );
+    const visibleIds = Array.isArray(idsRes?.[0]?.result)
+      ? idsRes[0].result
+      : [];
+
     await waitForSelector(tabId, "[title*='Выделить все']", WAIT_PANEL_MS);
 
     const r2 = await exec(tabId, () => {
@@ -1047,6 +1435,13 @@ async function markAllReadViaTab(url) {
     }
 
     await new Promise((r) => setTimeout(r, MARK_READ_DELAY_MS));
+
+    const captures = await collectTabApiCaptures(tabId);
+    await learnAndSaveApiProfile(captures, {
+      email: resolvedEmail,
+      targetIds: visibleIds,
+    });
+
     return { via: "tab-fallback" };
   } finally {
     try {
@@ -1065,7 +1460,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           await chrome.storage.local.get(ACCOUNTS_KEY);
         const { [LAST_MESSAGES_KEY]: cache = {} } =
           await chrome.storage.local.get(LAST_MESSAGES_KEY);
-        sendResponse({ accounts, cache });
+        const { hasUpdate } = await getApiProfileState();
+        sendResponse({ accounts, cache, hasLearnedApiUpdate: hasUpdate });
+      } else if (msg?.type === "getLearnedApiProfile") {
+        const { learned, bundled, hasUpdate } = await getApiProfileState();
+        sendResponse({
+          ok: true,
+          hasUpdate,
+          profile: learned || bundled,
+        });
       } else if (msg?.type === "markRead") {
         try {
           let details = null;
@@ -1075,7 +1478,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
               details = await markMessagesReadViaApi(msg.email, msg.items);
             } catch (apiErr) {
               console.warn("markMessagesReadViaApi fallback:", apiErr);
-              details = await markMessagesReadViaTab(msg.items);
+              details = await markMessagesReadViaTab(msg.items, msg.email);
             }
           }
           // ▶️ 1 письмо
@@ -1091,7 +1494,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
               details = await markMessagesReadViaApi(msg.email, single);
             } catch (apiErr) {
               console.warn("markMessagesReadViaApi (single) fallback:", apiErr);
-              details = await markMessagesReadViaTab(single);
+              details = await markMessagesReadViaTab(single, msg.email);
             }
           }
           // ▶️ Все письма
@@ -1101,7 +1504,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             } catch (apiErr) {
               console.warn("markAllReadViaApi fallback:", apiErr);
               details = await markAllReadViaTab(
-                "https://e.mail.ru/search/?q_read=1"
+                "https://e.mail.ru/search/?q_read=1",
+                msg.email
               );
             }
           }

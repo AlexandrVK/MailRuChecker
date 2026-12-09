@@ -3,14 +3,84 @@ const UNREAD_FILTER_URL = "https://e.mail.ru/search/?q_read=1";
 const LAST_MESSAGES_KEY = "lastMessages";
 
 document.addEventListener("DOMContentLoaded", async () => {
+  initApiProfileDownloadControl();
   await updateCache();
   await refresh();
 });
+
+function updateApiDownloadVisibility(hasUpdate) {
+  const btn = document.getElementById("apiProfileDownload");
+  if (!btn) return;
+  btn.hidden = !hasUpdate;
+  if (!hasUpdate) {
+    btn.classList.remove("step-1", "step-2");
+  }
+}
+
+function initApiProfileDownloadControl() {
+  const btn = document.getElementById("apiProfileDownload");
+  if (!btn) return;
+
+  let clickCount = 0;
+  let resetTimer = null;
+
+  function resetClicks() {
+    clickCount = 0;
+    clearTimeout(resetTimer);
+    resetTimer = null;
+    btn.classList.remove("step-1", "step-2");
+  }
+
+  btn.addEventListener("click", async (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    clickCount++;
+    clearTimeout(resetTimer);
+
+    if (clickCount === 1) {
+      btn.classList.add("step-1");
+      btn.classList.remove("step-2");
+      resetTimer = setTimeout(resetClicks, 2500);
+      return;
+    }
+
+    if (clickCount === 2) {
+      btn.classList.remove("step-1");
+      btn.classList.add("step-2");
+      resetTimer = setTimeout(resetClicks, 2500);
+      return;
+    }
+
+    // 3-й клик — скачиваем обновлённый api_profile.json
+    resetClicks();
+    try {
+      const res = await send({ type: "getLearnedApiProfile" });
+      if (!res?.ok || !res.profile) return;
+
+      const jsonText = JSON.stringify(res.profile, null, 2) + "\n";
+      const blob = new Blob([jsonText], {
+        type: "application/json;charset=utf-8",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "api_profile.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+      console.error("Ошибка скачивания api_profile.json:", e);
+    }
+  });
+}
 
 // ---- Основное обновление списка ----
 async function refresh() {
   try {
     const state = await send({ type: "getState" });
+    updateApiDownloadVisibility(Boolean(state.hasLearnedApiUpdate));
 
     const cache =
       state.cache || state.lastMessages || state.last_messages || {};

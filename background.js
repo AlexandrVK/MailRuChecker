@@ -1,11 +1,14 @@
-// background.js (MV3 service worker) — Mail.ru Checker v1.0.0
+// background.js (MV3 service worker) — Mail.ru Checker v1.0.1
 // ✔ отображает точное число непрочитанных писем (бейдж и активные иконки)
 // ✔ формирует прямые ссылки на письма (fid/id формат)
 // ✔ помечает 1 письмо, выделенные письма и все письма напрямую через API e.mail.ru/api/v1/messages/marks
-// ✔ работает полностью в фоне без открытия скрытых вкладок
+// ✔ автоматический резервный fallback на скрытую вкладку, если Mail.ru изменит схему API
 
 const POLL_PERIOD_MINUTES = 0.5;         // минимум для chrome.alarms в Chrome 120+ (30 сек)
 const WEB_TOKEN_TTL_MS = 10 * 60 * 1000; // 10 минут кэша веб-токена
+const MARK_READ_DELAY_MS = 2000;         // пауза в fallback-режиме перед закрытием вкладки
+const WAIT_LETTERS_MS = 20000;           // ожидание загрузки списка писем (a.llc) в fallback
+const WAIT_PANEL_MS = 10000;             // ожидание панели "Выделить все" / "Прочитать" в fallback
 
 const ACCOUNTS_KEY = "accounts";
 const LAST_MESSAGES_KEY = "lastMessages";
@@ -379,7 +382,7 @@ async function fetchUnreadList(email) {
   return { count, messages: list };
 }
 
-// ---------------- DIRECT API MARK READ ----------------
+// ---------------- DIRECT API MARK READ (основной способ) ----------------
 
 function parseCleanMessageId(item) {
   const rawId = String(item?.id || "").trim();
@@ -560,7 +563,7 @@ async function resolveAccountEmail(preferredEmail) {
   return typeof first === "string" ? first : first?.email || "";
 }
 
-async function markMessagesRead(email, items) {
+async function markMessagesReadViaApi(email, items) {
   const resolvedEmail = await resolveAccountEmail(email);
   if (!resolvedEmail) {
     throw new Error("Не указан email аккаунта");
@@ -602,13 +605,14 @@ async function markMessagesRead(email, items) {
     const marksPayload = groupMarksByFolder(parsed);
     const resp = await postMessageMarks(resolvedEmail, token, marksPayload);
     return {
+      via: "api",
       marked: Array.isArray(resp?.body) ? resp.body.length : parsed.length,
       total: parsed.length,
     };
   });
 }
 
-async function markAllRead(email) {
+async function markAllReadViaApi(email) {
   const resolvedEmail = await resolveAccountEmail(email);
   if (!resolvedEmail) {
     throw new Error("Не указан email аккаунта");
@@ -648,8 +652,407 @@ async function markAllRead(email) {
       }
     }
 
-    return { marked: totalMarked };
+    return { via: "api", marked: totalMarked };
   });
+}
+
+// ---------------- FALLBACK MARK READ (скрытая вкладка на случай смены API) ----------------
+
+function waitForTabLoad(tabId, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      resolve();
+    };
+
+    const onUpdated = (id, info) => {
+      if (id === tabId && info.status === "complete") {
+        done();
+      }
+    };
+
+    const onRemoved = (id) => {
+      if (id === tabId) done();
+    };
+
+    const timer = setTimeout(done, timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+
+    chrome.tabs
+      .get(tabId)
+      .then((t) => {
+        if (t?.status === "complete") done();
+      })
+      .catch(done);
+  });
+}
+
+async function openHiddenTab(url) {
+  const tab = await chrome.tabs.create({
+    url,
+    active: false,
+  });
+
+  await waitForTabLoad(tab.id, WAIT_LETTERS_MS);
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => {
+        const style = document.createElement("style");
+        style.textContent = `
+          img, picture, video {
+            display: none !important;
+          }
+        `;
+        document.documentElement.appendChild(style);
+      },
+    });
+  } catch {}
+
+  return tab.id;
+}
+
+function waitForSelector(tabId, selector, timeout = 10000) {
+  return chrome.scripting.executeScript({
+    target: { tabId },
+    func: (selector, timeout) => {
+      return new Promise((resolve, reject) => {
+        const found = document.querySelector(selector);
+        if (found) return resolve(true);
+
+        const obs = new MutationObserver(() => {
+          if (document.querySelector(selector)) {
+            obs.disconnect();
+            clearTimeout(timer);
+            resolve(true);
+          }
+        });
+
+        obs.observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+        });
+
+        const timer = setTimeout(() => {
+          obs.disconnect();
+          reject(new Error(`Timeout waiting for selector: ${selector}`));
+        }, timeout);
+      });
+    },
+    args: [selector, timeout],
+  });
+}
+
+async function exec(tabId, fn, args = []) {
+  return chrome.scripting.executeScript({
+    target: { tabId },
+    func: fn,
+    args,
+  });
+}
+
+function extractMessageIds(item) {
+  const candidates = new Set();
+  const rawId = String(item?.id || "").trim();
+  if (rawId) {
+    candidates.add(rawId);
+    if (rawId.includes(":")) {
+      const afterColon = rawId.split(":").pop().trim();
+      if (afterColon) candidates.add(afterColon);
+    }
+  }
+
+  const rawHref = String(item?.href || "").trim();
+  if (rawHref) {
+    let decoded = rawHref;
+    try {
+      decoded = decodeURIComponent(rawHref);
+    } catch {}
+
+    const colonMatch = decoded.match(/(\d+:\d{4,})/);
+    if (colonMatch) {
+      candidates.add(colonMatch[1]);
+      candidates.add(colonMatch[1].split(":")[1]);
+    } else {
+      try {
+        const pathname = new URL(decoded).pathname;
+        const segments = pathname.split("/").filter(Boolean);
+        const numericSegments = segments.filter((s) => /^\d+$/.test(s));
+        if (numericSegments.length) {
+          const longest = numericSegments.reduce((a, b) =>
+            b.length >= a.length ? b : a
+          );
+          candidates.add(longest);
+        }
+      } catch {
+        const allNums = decoded.match(/\d+/g);
+        if (allNums?.length) {
+          const longest = allNums.reduce((a, b) =>
+            b.length >= a.length ? b : a
+          );
+          candidates.add(longest);
+        }
+      }
+    }
+  }
+
+  return Array.from(candidates).filter(Boolean);
+}
+
+async function markMessagesReadViaTab(items) {
+  const targets = (Array.isArray(items) ? items : [])
+    .map((item) => extractMessageIds(item))
+    .filter((ids) => ids.length > 0);
+
+  if (!targets.length) {
+    throw new Error("Не удалось определить идентификаторы писем для пометки");
+  }
+
+  const tabId = await openHiddenTab("https://e.mail.ru/search/?q_read=1");
+
+  try {
+    await waitForSelector(tabId, "a.llc", WAIT_LETTERS_MS);
+
+    const execRes = await exec(
+      tabId,
+      async (targetGroups) => {
+        function rc(el) {
+          [
+            "pointerover",
+            "pointerenter",
+            "mouseover",
+            "mouseenter",
+            "pointermove",
+            "mousemove",
+            "pointerdown",
+            "mousedown",
+            "pointerup",
+            "mouseup",
+            "click",
+          ].forEach((t) =>
+            el.dispatchEvent(
+              new MouseEvent(t, { bubbles: true, cancelable: true, view: window })
+            )
+          );
+        }
+
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+        function findRow(candidates) {
+          const rows = Array.from(document.querySelectorAll("a.llc"));
+          for (const row of rows) {
+            const dataId = row.getAttribute("data-id") || "";
+            if (dataId) {
+              if (candidates.includes(dataId)) return row;
+              if (dataId.includes(":")) {
+                const tail = dataId.split(":").pop();
+                if (tail && candidates.includes(tail)) return row;
+              }
+            }
+
+            const href = row.getAttribute("href") || "";
+            if (href) {
+              let decodedHref = href;
+              try {
+                decodedHref = decodeURIComponent(href);
+              } catch {}
+              for (const cid of candidates) {
+                if (
+                  decodedHref.includes(`/${cid}/`) ||
+                  decodedHref.includes(`:${cid}/`) ||
+                  decodedHref.endsWith(`/${cid}`) ||
+                  decodedHref.endsWith(`:${cid}`) ||
+                  decodedHref.includes(`/${cid}?`) ||
+                  decodedHref.includes(`:${cid}?`)
+                ) {
+                  return row;
+                }
+              }
+            }
+          }
+          return null;
+        }
+
+        function findScrollContainer() {
+          const firstRow = document.querySelector("a.llc");
+          let el = firstRow?.parentElement || null;
+          while (el && el !== document.documentElement) {
+            const style = getComputedStyle(el);
+            if (
+              el.scrollHeight > el.clientHeight + 20 &&
+              /(auto|scroll)/.test(style.overflowY)
+            ) {
+              return el;
+            }
+            el = el.parentElement;
+          }
+          return document.scrollingElement || document.documentElement;
+        }
+
+        const remaining = targetGroups.map((candidates, index) => ({
+          index,
+          candidates,
+          done: false,
+        }));
+
+        let marked = 0;
+        let alreadyRead = 0;
+
+        async function processVisible() {
+          for (const item of remaining) {
+            if (item.done) continue;
+            const row = findRow(item.candidates);
+            if (!row) continue;
+
+            const dot = row.querySelector('aside[title="Пометить прочитанным"]');
+            if (dot) {
+              row.scrollIntoView({ block: "center" });
+              rc(dot);
+              item.done = true;
+              marked++;
+              await sleep(180);
+            } else if (
+              row.querySelector('aside[title="Пометить непрочитанным"]')
+            ) {
+              item.done = true;
+              alreadyRead++;
+            }
+          }
+        }
+
+        await processVisible();
+
+        if (remaining.some((item) => !item.done)) {
+          const scroller = findScrollContainer();
+          const maxSteps = 15;
+          for (let step = 0; step < maxSteps; step++) {
+            if (!remaining.some((item) => !item.done)) break;
+            const prevTop = scroller.scrollTop;
+            const delta = Math.max(300, Math.floor(scroller.clientHeight * 0.7));
+            scroller.scrollTop = prevTop + delta;
+            await sleep(350);
+            await processVisible();
+            if (scroller.scrollTop === prevTop) break;
+          }
+        }
+
+        const notFound = remaining
+          .filter((item) => !item.done)
+          .map((item) => item.candidates[0]);
+
+        return {
+          via: "tab-fallback",
+          ok: marked > 0 || alreadyRead > 0,
+          marked,
+          alreadyRead,
+          total: remaining.length,
+          notFound,
+        };
+      },
+      [targets]
+    );
+
+    const result = execRes?.[0]?.result;
+    if (!result?.ok) {
+      throw new Error(
+        `Не удалось найти письма в списке Mail.ru: ${JSON.stringify(
+          result?.notFound || []
+        )}`
+      );
+    }
+
+    await new Promise((r) => setTimeout(r, MARK_READ_DELAY_MS));
+    return result;
+  } finally {
+    try {
+      await chrome.tabs.remove(tabId);
+    } catch {}
+  }
+}
+
+async function markAllReadViaTab(url) {
+  const tabId = await openHiddenTab(url);
+
+  try {
+    await waitForSelector(tabId, "a.llc", WAIT_LETTERS_MS);
+    await waitForSelector(tabId, "[title*='Выделить все']", WAIT_PANEL_MS);
+
+    const r2 = await exec(tabId, () => {
+      function rc(el) {
+        [
+          "pointerover",
+          "pointerenter",
+          "mouseover",
+          "mouseenter",
+          "pointermove",
+          "mousemove",
+          "pointerdown",
+          "mousedown",
+          "pointerup",
+          "mouseup",
+          "click",
+        ].forEach((t) =>
+          el.dispatchEvent(
+            new MouseEvent(t, { bubbles: true, cancelable: true, view: window })
+          )
+        );
+      }
+      const btn = document.querySelector("[title*='Выделить все']");
+      if (!btn) return { ok: false, reason: "select_all not found" };
+      rc(btn);
+      return { ok: true };
+    });
+
+    if (!r2?.[0]?.result?.ok) {
+      throw new Error(r2?.[0]?.result?.reason || "select_all failed");
+    }
+
+    await waitForSelector(tabId, ".button2_status_read", WAIT_PANEL_MS);
+
+    const r3 = await exec(tabId, () => {
+      function rc(el) {
+        [
+          "pointerover",
+          "pointerenter",
+          "mouseover",
+          "mouseenter",
+          "pointermove",
+          "mousemove",
+          "pointerdown",
+          "mousedown",
+          "pointerup",
+          "mouseup",
+          "click",
+        ].forEach((t) =>
+          el.dispatchEvent(
+            new MouseEvent(t, { bubbles: true, cancelable: true, view: window })
+          )
+        );
+      }
+      const btn = document.querySelector(".button2_status_read");
+      if (!btn) return { ok: false, reason: "read btn not found" };
+      rc(btn);
+      return { ok: true };
+    });
+
+    if (!r3?.[0]?.result?.ok) {
+      throw new Error(r3?.[0]?.result?.reason || "read btn failed");
+    }
+
+    await new Promise((r) => setTimeout(r, MARK_READ_DELAY_MS));
+    return { via: "tab-fallback" };
+  } finally {
+    try {
+      await chrome.tabs.remove(tabId);
+    } catch {}
+  }
 }
 
 // ---------------- messaging ----------------
@@ -668,21 +1071,39 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           let details = null;
           // ▶️ Групповая пометка выделенных писем
           if (Array.isArray(msg.items) && msg.items.length > 0) {
-            details = await markMessagesRead(msg.email, msg.items);
+            try {
+              details = await markMessagesReadViaApi(msg.email, msg.items);
+            } catch (apiErr) {
+              console.warn("markMessagesReadViaApi fallback:", apiErr);
+              details = await markMessagesReadViaTab(msg.items);
+            }
           }
           // ▶️ 1 письмо
           else if (msg.href || msg.id) {
-            details = await markMessagesRead(msg.email, [
+            const single = [
               {
                 id: msg.id || "",
                 fid: msg.fid ?? "",
                 href: msg.href || "",
               },
-            ]);
+            ];
+            try {
+              details = await markMessagesReadViaApi(msg.email, single);
+            } catch (apiErr) {
+              console.warn("markMessagesReadViaApi (single) fallback:", apiErr);
+              details = await markMessagesReadViaTab(single);
+            }
           }
           // ▶️ Все письма
           else {
-            details = await markAllRead(msg.email);
+            try {
+              details = await markAllReadViaApi(msg.email);
+            } catch (apiErr) {
+              console.warn("markAllReadViaApi fallback:", apiErr);
+              details = await markAllReadViaTab(
+                "https://e.mail.ru/search/?q_read=1"
+              );
+            }
           }
 
           await pollAll(true);

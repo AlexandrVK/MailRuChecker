@@ -185,6 +185,7 @@ async function refresh() {
         try {
           const items = selectedEntries.map(({ msg }) => ({
             id: msg.id || composeId(msg),
+            fid: msg.fid ?? msg.folder_id ?? msg.folder ?? "",
             href: msg.link || buildMessageLink(msg),
           }));
 
@@ -331,6 +332,7 @@ async function refresh() {
                 const res = await send({
                   type: "markRead",
                   email,
+                  fid: m.fid ?? m.folder_id ?? m.folder ?? "",
                   href: m.link || buildMessageLink(m),
                   id,
                 });
@@ -439,22 +441,35 @@ function renderManualAccountForm(list) {
 }
 
 // ---- Вспомогательные функции ----
-function send(msg) {
+function sendOnce(msg) {
   return new Promise((resolve) => {
     try {
       chrome.runtime.sendMessage(msg, (res) => {
         if (chrome.runtime.lastError) {
-          console.error("chrome.runtime.lastError:", chrome.runtime.lastError);
-          resolve({ ok: false, error: chrome.runtime.lastError.message });
+          const errMsg = chrome.runtime.lastError.message || "runtime error";
+          resolve({ ok: false, error: errMsg, __transient: true });
         } else {
           resolve(res || {});
         }
       });
     } catch (e) {
-      console.error("send() error:", e);
-      resolve({ ok: false, error: e.message });
+      resolve({ ok: false, error: e.message, __transient: true });
     }
   });
+}
+
+async function send(msg) {
+  const first = await sendOnce(msg);
+  if (first?.__transient) {
+    await new Promise((r) => setTimeout(r, 150));
+    const retry = await sendOnce(msg);
+    if (retry?.__transient) {
+      console.error("send() failed after retry:", retry.error);
+      return { ok: false, error: retry.error };
+    }
+    return retry;
+  }
+  return first;
 }
 
 // ----- normalizeFrom: под разные версии данных -----

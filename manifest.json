@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "MailRU Checker",
   "description": "Отображение количества непрочитанных сообщений в почтовом ящике Mail.ru",
-  "version": "0.0.5",
+  "version": "1.0.0",
   "icons": {
     "16": "img/16_activ.png",
     "48": "img/48_activ.png",
@@ -16,8 +16,7 @@
   "permissions": [
     "alarms",
     "storage",
-    "tabs",
-    "scripting"
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "https://e.mail.ru/*",

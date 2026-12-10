@@ -122,6 +122,11 @@ async function refresh() {
       let lastClickedIndex = null;
       let isBusy = false;
 
+      // Закрепляемая шапка аккаунта: заголовок + ошибки + "Выделить все"
+      const stickyHead = document.createElement("div");
+      stickyHead.className = "acc-sticky";
+      block.appendChild(stickyHead);
+
       // Заголовок аккаунта: email | [Прочитать выделенное] [Прочитать все] | [счётчик]
       const title = document.createElement("div");
       title.className = "acc-title";
@@ -165,13 +170,13 @@ async function refresh() {
       title.appendChild(emailEl);
       title.appendChild(actions);
       title.appendChild(countEl);
-      block.appendChild(title);
+      stickyHead.appendChild(title);
 
       // Встроенный блок ошибок (вместо alert)
       const errorBanner = document.createElement("div");
       errorBanner.className = "error-banner";
       errorBanner.hidden = true;
-      block.appendChild(errorBanner);
+      stickyHead.appendChild(errorBanner);
 
       function showError(text) {
         errorBanner.textContent = text;
@@ -334,7 +339,7 @@ async function refresh() {
 
         selectAllRow.appendChild(selectAllCheckbox);
         selectAllRow.appendChild(selectAllLabel);
-        block.appendChild(selectAllRow);
+        stickyHead.appendChild(selectAllRow);
 
         msgs.forEach((m) => {
           try {

@@ -3,7 +3,7 @@
 ## Extension Overview
 
 - **Name:** MailRU Checker
-- **Version:** 1.0.1
+- **Version:** 1.1.1
 - **Category:** Productivity / Communication
 - **Language:** Russian (ru)
 - **Repository:** https://github.com/AlexandrVK/MailRuChecker
@@ -45,6 +45,9 @@ MailRU Checker — лёгкое расширение для Google Chrome на �
 - Нет внешней аналитики, трекеров и удалённо загружаемого кода.
 
 ## Changelog
+
+### v1.1.1
+- Закреплена верхняя шапка и панель управления аккаунтом (кнопки действий, счётчик и «Выделить все») при прокрутке списка писем в popup.
 
 ### v1.0.1
 - Восстановлен автоматический резервный fallback на скрытую вкладку `e.mail.ru` (и разрешения `tabs`, `scripting`) на случай изменения внутреннего API Mail.ru; в штатной работе пометка по-прежнему выполняется напрямую через API без открытия вкладок.
